@@ -69,5 +69,7 @@ test('native panel sizing uses the selected monitor work area and scale', () => 
   assert.match(geometry, /m\.work_area\(\)/);
   assert.match(geometry, /wa\.size\.width as f64 \/ scale/);
   assert.match(geometry, /wa\.size\.height as f64 \/ scale/);
-  assert.match(geometry, /PANEL_W\.min\(available_w\)/);
+  assert.match(geometry, /collapsed\.map\(clamp_collapsed\)\.unwrap_or\(\(PANEL_W, PANEL_H\)\)/);
+  assert.match(geometry, /lw\.min\(available_w\)/);
+  assert.match(geometry, /let y = wa\.position\.y;/);
 });

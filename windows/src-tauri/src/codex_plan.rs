@@ -57,7 +57,7 @@ pub fn read() -> Option<Value> {
     }
     let _busy = NotBusy;
 
-    let candidates = platform::codex_candidates();
+    let candidates = platform::cli_candidates("codex");
     let answer = try_candidates(&candidates, TIMEOUT, read_from);
     if answer.is_none() {
         crate::log::line("codex plan: no usable CLI rate-limit response within discovery budget");

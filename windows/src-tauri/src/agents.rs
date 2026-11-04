@@ -1298,6 +1298,25 @@ mod tests {
     }
 
     #[test]
+    fn the_opencode_plugin_maps_opencode_2_turns() {
+        // OpenCode 2 never sends session.idle: a turn ends with
+        // session.execution.succeeded, its session id in `data` (#717).
+        let home = scratch("plugin-opencode-2");
+        let relay = linux();
+        let plan = config_file::preview(&Agent::OpenCode.edits(&home, &relay, true)).unwrap();
+        apply_in(Agent::OpenCode, &home, &relay, true, &plan.fingerprint).unwrap();
+        let main = std::fs::read_to_string(&Agent::OpenCode.files(&home)[0]).unwrap();
+        assert!(main.contains("'session.execution.started': 'UserPromptSubmit'"));
+        assert!(main.contains("'session.execution.succeeded': 'Stop'"));
+        assert!(main.contains("'session.execution.failed': 'StopFailure'"));
+        assert!(main.contains("event?.data?.sessionID"));
+        assert!(main.contains("ctx.location?.directory"));
+        // OpenCode 1 keeps its own names.
+        assert!(main.contains("'session.idle': 'Stop'"));
+        let _ = std::fs::remove_dir_all(home);
+    }
+
+    #[test]
     fn a_plugin_file_coucou_did_not_write_is_left_alone() {
         let home = scratch("plugin-foreign");
         let file = Agent::OpenCode.files(&home)[0].clone();

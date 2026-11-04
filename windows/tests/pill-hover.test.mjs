@@ -12,9 +12,11 @@ test('tooltip changes preserve the capsule and its clickable buttons', () => {
     children = [];
     style = {};
     parentElement = null;
+    get parentNode() { return this.parentElement; }
     classList = { toggle() {} };
     constructor(className = '') { this.className = className; }
     append(node) { node.remove(); this.children.push(node); node.parentElement = this; }
+    prepend(node) { node.remove(); this.children.unshift(node); node.parentElement = this; }
     remove() {
       if (!this.parentElement) return;
       if (this.className === 'capsule') detachments++;
@@ -35,6 +37,7 @@ test('tooltip changes preserve the capsule and its clickable buttons', () => {
   const make = new Function('root', 'el', 'content', 'bubble', `
     const state = { edge: 'bottom', phase: 'idle', key: 'right_ctrl', noteStartedAt: null, voice: null };
     const platform = 'windows', RESTING_LENGTH = 44, OPEN_THICKNESS = 34, RESTING_THICKNESS = 8;
+    const visible = () => true;
     const look = () => 'toolbar', vertical = () => false, openLength = () => 150;
     const mochi = { setState() {} }, wake = () => {}, reportHot = () => {};
     const requestAnimationFrame = fn => fn(), setTimeout = () => {};

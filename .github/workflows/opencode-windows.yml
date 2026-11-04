@@ -1,4 +1,4 @@
-name: OpenCode Windows candidate build
+name: Custom Windows MSI build
 
 on:
   workflow_dispatch:
@@ -10,6 +10,9 @@ on:
 
 permissions:
   contents: read
+
+env:
+  VITE_EXPERIMENTAL_DICTATION: 'false'
 
 concurrency:
   group: opencode-windows-${{ github.ref }}
@@ -80,7 +83,7 @@ jobs:
       - name: Upload candidate executable and MSI installer
         uses: actions/upload-artifact@v7
         with:
-          name: Coucou-OpenCode-Windows-${{ github.sha }}
+          name: Coucou-Custom-Windows-0.5.9-${{ github.sha }}
           path: |
             windows/target/release/coucou.exe
             windows/target/release/coucou-hook.exe
@@ -89,4 +92,4 @@ jobs:
             windows/target/release/SHA256SUMS.txt
             windows/target/release/BUILD-REF.txt
           if-no-files-found: error
-          retention-days: 3
+          retention-days: 14
