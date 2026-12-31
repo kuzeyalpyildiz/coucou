@@ -116,11 +116,16 @@ fn is_terminal(id: &str) -> bool {
 
 // ── Setup, on and off ─────────────────────────────────────────────────────────
 
-pub fn setup(app: &AppHandle) {
-    // Sound left muted by a Coucou that quit while listening comes back.
-    hush::setup();
+/// Register saved preferences/history before any webview can request them.
+/// Window creation and microphone/key listeners still belong to setup below.
+pub fn prepare(app: &AppHandle) {
     let flow = Arc::new(Flow { store: Mutex::new(Store::load()), running: Mutex::new(None) });
-    app.manage(flow.clone());
+    app.manage(flow);
+}
+
+pub fn setup(app: &AppHandle) {
+    hush::setup();
+    let Some(flow) = get(app) else { return };
     pill::setup(app);
     let prefs = flow.store.lock().unwrap().prefs.clone();
     pill::update(app, |s| {
@@ -176,7 +181,6 @@ fn enable(app: &AppHandle, flow: &Arc<Flow>) {
         .ok();
     *running = Some(Running { tx, _listener: listener });
     drop(running);
-    speech::preload();
     pill::update(app, |s| s.enabled = true);
     crate::log::line(format!("flow dictation on ({})", prefs.key.label(&prefs.key_combo)));
 }
@@ -204,6 +208,24 @@ struct Listening {
     take: Arc<Mutex<audio::Take>>,
     started: Instant,
     app: Option<(String, String)>,
+}
+
+/// True while a dictation is being captured, so the idle watchdog keeps the
+/// model loaded under it. Cleared when the capture is dropped.
+fn dictating() -> &'static AtomicBool {
+    static D: AtomicBool = AtomicBool::new(false);
+    &D
+}
+
+/// Whether a dictation is currently being captured.
+pub fn is_dictating() -> bool {
+    dictating().load(Ordering::Relaxed)
+}
+
+impl Drop for Listening {
+    fn drop(&mut self) {
+        dictating().store(false, Ordering::Relaxed);
+    }
 }
 
 fn run(app: AppHandle, flow: Arc<Flow>, rx: mpsc::Receiver<(KeyEvent, Instant)>) {
@@ -313,7 +335,12 @@ fn run(app: AppHandle, flow: Arc<Flow>, rx: mpsc::Receiver<(KeyEvent, Instant)>)
 
 /// Opens the microphone. None (and the pill says why) when it can't.
 fn begin(app: &AppHandle, flow: &Arc<Flow>) -> Option<Listening> {
-    if !speech::is_ready() {
+    let model = flow.store.lock().unwrap().prefs.dictation_model;
+    let ready = match model {
+        store::DictationModel::Parakeet => speech::is_ready(),
+        store::DictationModel::Multilingual => speech::multilingual::is_ready(),
+    };
+    if !ready {
         pill::announce(
             app,
             "download",
@@ -340,6 +367,10 @@ fn begin(app: &AppHandle, flow: &Arc<Flow>) -> Option<Listening> {
     match capture {
         Ok(capture) => {
             let app_front = os::foreground_app().filter(|(id, _)| !is_shell(id));
+            // Load the model while the user speaks, so the first dictation is
+            // ready without keeping it (and its ~650 MB) resident all session.
+            if model == store::DictationModel::Parakeet { speech::preload(); }
+            dictating().store(true, Ordering::Relaxed);
             pill::update(app, |s| s.phase = "listening".into());
             let quiet = flow.store.lock().unwrap().prefs.mute_others;
             Some(Listening { capture, _hush: hush::hush(quiet), take, started: Instant::now(), app: app_front })
@@ -392,7 +423,11 @@ fn finish(app: &AppHandle, flow: &Arc<Flow>, mut l: Listening, busy: Arc<AtomicB
 
 fn process(app: &AppHandle, flow: &Arc<Flow>, samples: &[f32], front: Option<&(String, String)>, seconds: f64) -> Result<(), String> {
     let started = Instant::now();
-    let transcript = speech::transcribe(samples).ok_or("the voice model is not loaded")?;
+    let model = flow.store.lock().unwrap().prefs.dictation_model;
+    let transcript = match model {
+        store::DictationModel::Parakeet => speech::transcribe(samples),
+        store::DictationModel::Multilingual => speech::multilingual::transcribe(samples),
+    }.ok_or("the selected dictation model is not loaded")?;
     let raw = transcript.text.trim().to_string();
     if raw.is_empty() {
         pill::update(app, |s| s.phase = "idle".into());
@@ -517,7 +552,7 @@ pub fn flow_set_prefs(app: AppHandle, flow: State<Arc<Flow>>, prefs: Prefs) {
     if prefs.enabled && (!before.enabled || restart) {
         enable(&app, &flow);
     }
-    if before.voice != prefs.voice || before.mic != prefs.mic {
+    if before.voice != prefs.voice || before.voice_commands != prefs.voice_commands || before.mic != prefs.mic {
         if before.mic != prefs.mic {
             crate::voice::restart(&app);
         } else {

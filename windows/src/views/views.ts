@@ -628,19 +628,22 @@ function buildQuestion(actions: ViewActions): ViewHost {
   const title = h("div", { class: "title question-text" });
   const row = h("div", { class: "actions options" });
   const fold = foldButton(actions);
-  const el = h("div", { class: "view" }, card("cyan", stack(116, 16, who, title, row), fold));
+  const content = stack(116, 16, who, title, row);
+  content.classList.add("question-content");
+  const el = h("div", { class: "view question-view" }, card("cyan", content, fold));
 
   // Where we are in the request on screen: which question, what is answered so
   // far, and what is ticked in a pick-several question.
   let requestId = "";
   let index = 0;
-  let answers: Record<string, string | string[]> = {};
+  let answers: Record<string, string | string[]> = Object.create(null);
   let picked = new Set<string>();
   // The buttons are only rebuilt when what they show changes: rebuilding them
   // between a mouse-down and a mouse-up would swallow the click.
   let rowKey = "";
 
-  const next = (question: string, answer: string | string[], total: number) => {
+  const next = (question: string, answer: string | string[], total: number, expectedRequest: string, expectedIndex: number) => {
+    if (State.pendingApproval?.requestId !== expectedRequest || index !== expectedIndex) return;
     answers[question] = answer;
     picked = new Set();
     index += 1;
@@ -672,7 +675,7 @@ function buildQuestion(actions: ViewActions): ViewHost {
       if (State.pendingApproval!.requestId !== requestId) {
         requestId = State.pendingApproval!.requestId;
         index = 0;
-        answers = {};
+        answers = Object.create(null);
         picked = new Set();
       }
       const q = questions[Math.min(index, questions.length - 1)];
@@ -687,11 +690,13 @@ function buildQuestion(actions: ViewActions): ViewHost {
       if (rowKey === key) return;
       rowKey = key;
       clear(row);
+      const displayedRequest = requestId;
+      const displayedIndex = index;
       for (const option of q.options) {
         const on = picked.has(option.label);
         const button = btn(option.label, on ? "primary" : "secondary", () => {
           if (!q.multiSelect) {
-            next(q.question, option.label, questions.length);
+            next(q.question, option.label, questions.length, displayedRequest, displayedIndex);
             return;
           }
           if (on) picked.delete(option.label);
@@ -701,9 +706,22 @@ function buildQuestion(actions: ViewActions): ViewHost {
         if (option.description) button.title = option.description;
         row.append(button);
       }
+      if (q.custom && !q.multiSelect) {
+        const input = h("input", { type: "text", class: "chat-input", "aria-label": q.question }) as HTMLInputElement;
+        const submit = () => {
+          if (input.value.trim()) next(q.question, input.value, questions.length, displayedRequest, displayedIndex);
+        };
+        const done = btn(tl("Done"), "primary", submit) as HTMLButtonElement;
+        done.disabled = true;
+        input.addEventListener("input", () => { done.disabled = !input.value.trim(); });
+        input.addEventListener("keydown", (event) => {
+          if (event.key === "Enter" && !event.isComposing) submit();
+        });
+        row.append(h("div", { class: "chat-bar question-answer" }, input, done));
+      }
       if (q.multiSelect) {
         const done = btn(tl("Done"), "primary", () => {
-          if (picked.size > 0) next(q.question, [...picked], questions.length);
+          if (picked.size > 0) next(q.question, [...picked], questions.length, displayedRequest, displayedIndex);
         });
         if (picked.size === 0) done.classList.add("off");
         row.append(done);

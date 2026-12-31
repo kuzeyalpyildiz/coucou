@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::os::windows::io::RawHandle;
 use std::os::windows::process::CommandExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use tauri::{AppHandle, Manager, WebviewWindow};
@@ -222,6 +222,7 @@ pub fn cli_candidates(name: &str) -> Vec<PathBuf> {
         out.push(appdata.join("npm").join(format!("{name}.cmd")));
     }
     if let Some(local) = var("LOCALAPPDATA") {
+        if name == "codex" { out.push(codex_desktop_cli(&local)); }
         out.push(local.join("Volta").join("bin").join(format!("{name}.exe")));
         out.push(local.join("pnpm").join(format!("{name}.cmd")));
     }
@@ -229,8 +230,23 @@ pub fn cli_candidates(name: &str) -> Vec<PathBuf> {
         out.push(home.join(".bun").join("bin").join(format!("{name}.exe")));
         out.push(home.join(".local").join("bin").join(format!("{name}.exe")));
     }
-    out.retain(|p| p.is_file());
+    // Single-candidate callers must not pick a nonexistent shim.
+    let mut seen = std::collections::HashSet::new();
+    out.retain(|p| p.is_file() && seen.insert(p.clone()));
     out
+}
+
+fn codex_desktop_cli(local: &Path) -> PathBuf {
+    local.join("Programs").join("OpenAI").join("Codex").join("bin").join("codex.exe")
+}
+
+#[cfg(test)]
+mod codex_discovery_tests {
+    #[test]
+    fn desktop_install_is_discovered_without_an_updated_path() {
+        let local = std::path::Path::new(r"C:\Users\Test\AppData\Local");
+        assert_eq!(super::codex_desktop_cli(local), local.join(r"Programs\OpenAI\Codex\bin\codex.exe"));
+    }
 }
 
 // ── Who we are ────────────────────────────────────────────────────────────────

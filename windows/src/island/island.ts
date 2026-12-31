@@ -7,7 +7,7 @@ import {
   CLOSED_BOT_D, CLOSED_H, closedContent, closedIsland, closedWidth, type ClosedContent,
 } from "../core/closed";
 import {
-  EXPANDED_CORNER, EXPANDED_W, NOTCH_W, PANEL_H, PANEL_W,
+  EXPANDED_CORNER, EXPANDED_W, NOTCH_W, PANEL_H, PANEL_W, fitExpandedSize,
   ROUNDED_CORNER, VIEW_LAYOUTS, botGlowOpacity, botPosition, chatPromptHeight,
   islandSize,
   QUESTION_PICKER_H,
@@ -15,6 +15,7 @@ import {
 } from "../core/layout";
 import { Sound } from "../core/sound";
 import { State, type AgentTask } from "../core/state";
+import { answerInTerminal } from "./terminal";
 import { SPOTIFY_ID, Spotify, islandDances } from "../core/spotify";
 import { YANDEX_MUSIC_ID, yandexIslandDances } from "../core/yandex-music";
 import { BotEngine, hexToRGB } from "../mochi/engine";
@@ -36,7 +37,7 @@ import { refreshHookPills } from "./integrations";
 import { restoreAlertFocus } from "./hooks";
 import { DesktopLink } from "./desktop";
 import type { ViewCommand } from "./shortcuts";
-import { DRAG_THRESHOLD } from "../mochi/desktop-logic";
+import { DRAG_THRESHOLD, gaze } from "../mochi/desktop-logic";
 import { Updates } from "./update";
 import { UPDATE_BLUE, showsUpdateHint } from "../whats-new/whats-new";
 
@@ -145,6 +146,7 @@ export class Island {
   private holdingOpen = false;
   /** Last shape handed to Rust for the click-through test. */
   private pushedRect = { x: -1, y: -1, w: -1, h: -1 };
+  private drawnGeometry = { inset: NaN, w: NaN, h: NaN, r: NaN };
 
   // Bot hover → love (IslandWindowController.botHoverIn)
   private botHovering = false;
@@ -296,8 +298,7 @@ export class Island {
         const req = State.pendingApproval;
         if (!req) return;
         Sound.play("blip");
-        void Bridge.approvalDecline(req.requestId);
-        this.closeApproval();
+        answerInTerminal(() => this.closeApproval());
       },
       toggleSound: () => {
         State.settings.soundEnabled = !State.settings.soundEnabled;
@@ -894,7 +895,7 @@ export class Island {
     if (State.mode === "hidden" && this.closedShows) {
       return { w: this.closedW, h: CLOSED_H, r: 10 };
     }
-    let { w, h } = islandSize(State.mode, State.view, State.chatHistory.length);
+    let { w, h } = islandSize(State.mode, State.view, State.chatHistory.length, State.chatModelPickerOpen);
     // The clock and the plan pill side by side need more room than the compact
     // island has: it widens by the pill, or the pill sits on the time.
     if (State.mode === "compact" && State.settings.showClock && claudeCompactPillVisible()) {
@@ -902,6 +903,9 @@ export class Island {
     }
     if (State.mode === "expanded" && State.view === "question" && State.pendingApproval?.questions) {
       h = QUESTION_PICKER_H;
+    }
+    if (State.mode === "expanded") {
+      ({ w, h } = fitExpandedSize(w, h, window.innerWidth, window.innerHeight));
     }
     const r = State.mode === "expanded" ? EXPANDED_CORNER : ROUNDED_CORNER;
     return { w, h, r };
@@ -925,21 +929,30 @@ export class Island {
     const w = this.width.value;
     const hh = this.height.value;
     const r = this.radius.value;
-    // Open under GNOME's top panel: the island still hangs from the top edge,
-    // its content starts below the panel (which takes the clicks over it).
     const inset = this.contentTop();
-    this.islandEl.style.width = `${w}px`;
-    this.islandEl.style.height = `${hh + inset}px`;
-    this.islandEl.style.borderTop = inset > 0 ? `${inset}px solid #000` : "";
-    this.islandEl.style.borderRadius = `0 0 ${r}px ${r}px`;
-    this.islandEl.style.transform = `translateX(-50%)`;
+    const previous = this.drawnGeometry;
+    if (previous.w !== w) {
+      this.islandEl.style.width = `${w}px`;
+      this.miniGrid.style.left = `${w - 40 - 14.5}px`;
+      this.greetingCanvas.style.left = `${(w - EXPANDED_W) / 2}px`;
+      this.uploadCanvas.el.style.left = `${(w - EXPANDED_W) / 2}px`;
+    }
+    if (previous.h !== hh || previous.inset !== inset) {
+      this.islandEl.style.height = `${hh + inset}px`;
+      if (previous.inset !== inset) {
+        previous.inset = inset;
+        this.islandEl.style.borderTop = inset > 0 ? `${inset}px solid #000` : "";
+      }
+      this.miniGrid.style.top = `${hh / 2 - 14.5}px`;
+      this.clockEl.style.height = `${hh}px`;
+    }
+    if (previous.r !== r) this.islandEl.style.borderRadius = `0 0 ${r}px ${r}px`;
+    if (Number.isNaN(previous.w)) this.islandEl.style.transform = `translateX(-50%)`;
+    previous.w = w;
+    previous.h = hh;
+    previous.r = r;
     // These follow the island as it resizes, so they belong here rather than in
     // the state-driven DOM sync.
-    this.miniGrid.style.left = `${w - 40 - 14.5}px`;
-    this.miniGrid.style.top = `${hh / 2 - 14.5}px`;
-    this.clockEl.style.height = `${hh}px`;
-    this.greetingCanvas.style.left = `${(w - EXPANDED_W) / 2}px`;
-    this.uploadCanvas.el.style.left = `${(w - EXPANDED_W) / 2}px`;
 
     const viewportW = window.innerWidth > 0 ? window.innerWidth : PANEL_W;
     const rect = { x: (viewportW - w) / 2, y: 0, w, h: hh + inset };
@@ -950,7 +963,7 @@ export class Island {
     }
   }
 
-  /** Island rect in window coordinates (origin top-left of the 720×320 window). */
+  /** Island rect in window coordinates (origin top-left of the native panel). */
   private islandRect(): { x: number; y: number; w: number; h: number } {
     const w = this.width.value;
     const hh = this.height.value;
@@ -1486,8 +1499,10 @@ export class Island {
           ? hexToRGB(focus.color)
           : null;
     this.engine.particleOverhang = BOT_OVERHANG;
-    this.engine.lookX = this.lookX();
-    this.engine.lookY = this.lookY();
+    const rect = this.islandRect();
+    const look = gaze({ x: rect.x + this.botCx.value, y: rect.y + this.botCy.value }, State.mouse);
+    this.engine.lookX = State.mode === "hidden" && !this.globalCursor ? this.closedLook.x : look.lookX;
+    this.engine.lookY = State.mode === "hidden" && !this.globalCursor ? this.closedLook.y : look.lookY;
     if (this.engine.morph > 0.3) {
       this.engine.slotHTarget = State.fileDragOver ? 0.2 : 0;
     } else {
@@ -1539,18 +1554,6 @@ export class Island {
   }
 
   /** BotCanvasView.lookX / lookY — tanh of the distance to the bot. */
-  private lookX(): number {
-    // In the closed island the cursor isn't followed: he looks around by himself.
-    if (State.mode === "hidden" && !this.globalCursor) return this.closedLook.x;
-    const rect = this.islandRect();
-    const botScreenX = rect.x + this.botCx.value;
-    return Math.tanh((State.mouse.x - botScreenX) / 260);
-  }
-
-  private lookY(): number {
-    if (State.mode === "hidden" && !this.globalCursor) return this.closedLook.y;
-    return -Math.tanh((State.mouse.y - this.contentTop() - this.botCy.value) / 200);
-  }
 
   private updateCountdown(nowMs: number) {
     // The state machine's own deadline, so the bar follows an auto-close delay

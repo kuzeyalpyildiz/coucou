@@ -84,6 +84,34 @@ pub enum SummaryEngine {
     Off,
 }
 
+/// Only dictation uses this selection; calls and wake words keep Parakeet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum DictationModel {
+    #[default]
+    Parakeet,
+    Multilingual,
+}
+
+#[cfg(test)]
+mod dictation_model_tests {
+    use super::*;
+
+    #[test]
+    fn old_preferences_keep_parakeet() {
+        let prefs: Prefs = serde_json::from_str("{}").unwrap();
+        assert_eq!(prefs.dictation_model, DictationModel::Parakeet);
+    }
+
+    #[test]
+    fn multilingual_selection_round_trips() {
+        let prefs: Prefs = serde_json::from_str(r#"{"dictationModel":"multilingual"}"#).unwrap();
+        assert_eq!(prefs.dictation_model, DictationModel::Multilingual);
+        assert_eq!(serde_json::to_value(prefs).unwrap()["dictationModel"], "multilingual");
+        assert!(serde_json::from_str::<Prefs>(r#"{"dictationModel":"arbitrary-path"}"#).is_err());
+    }
+}
+
 /// The preferences of dictation and of the window.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -99,6 +127,7 @@ pub struct Prefs {
     pub hide_pill: bool,
     /// The microphone by name; empty is the system's default.
     pub mic: String,
+    pub dictation_model: DictationModel,
     /// Days the history is kept: 0 = not kept, -1 = forever.
     pub keep_days: i64,
     /// Clean the words with Claude before pasting them (needs the Claude key).
@@ -110,6 +139,8 @@ pub struct Prefs {
     pub open_at_launch: bool,
     /// « OK Coucou »: listen for it and answer with Claude (needs the Claude key).
     pub voice: bool,
+    /// Local, opt-in app commands. Independent from dictation and Claude voice.
+    pub voice_commands: bool,
     /// The other apps' sound is muted while Coucou listens to you (Windows).
     pub mute_others: bool,
     /// How Coucou answers out loud: "system", "elevenlabs" or "off".
@@ -129,12 +160,14 @@ impl Default for Prefs {
             edge: Edge::Bottom,
             hide_pill: false,
             mic: String::new(),
+            dictation_model: DictationModel::Parakeet,
             keep_days: 30,
             cleanup: false,
             default_style: Style::Natural,
             summary_engine: SummaryEngine::Claude,
             open_at_launch: true,
             voice: false,
+            voice_commands: false,
             mute_others: true,
             voice_output: "system".into(),
             voice_gender: "female".into(),
@@ -608,5 +641,17 @@ mod tests {
         assert_eq!(p.key, FlowKey::RightAlt);
         assert_eq!(p.keep_days, 30);
         assert!(p.open_at_launch);
+        assert!(!p.voice_commands, "upgrades must never turn on microphone commands");
+        assert!(!p.voice);
+    }
+
+    #[test]
+    fn app_commands_are_independent_from_dictation_and_ai_voice() {
+        let p: Prefs = serde_json::from_str(r#"{"voiceCommands":true}"#).unwrap();
+        assert!(p.voice_commands);
+        assert!(!p.enabled);
+        assert!(!p.voice);
+        let saved = serde_json::to_value(&p).unwrap();
+        assert_eq!(saved["voiceCommands"], true);
     }
 }

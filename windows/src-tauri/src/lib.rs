@@ -26,6 +26,7 @@ mod island;
 mod launch;
 mod local_chat;
 mod log;
+mod memory;
 mod mail;
 mod net;
 mod notes;
@@ -423,8 +424,18 @@ fn open_session(session_id: Option<String>, path: Option<String>) -> bool {
     }
 }
 
-/// The Claude Desktop pill's target: the Claude app (Windows, and Linux with
-/// Anthropic's .deb).
+/// A question handoff must focus its existing session, never launch an
+/// unrelated editor when ownership cannot be resolved (e.g. a headless service).
+#[tauri::command]
+async fn focus_session(session_id: String, path: Option<String>) -> bool {
+    let Some(owners) = session_window::lookup(&session_id) else { return false };
+    let folder = path.as_deref().map(session_window::folder_name).unwrap_or_default().to_string();
+    tauri::async_runtime::spawn_blocking(move || platform::focus_session_window(&owners, &folder))
+        .await.unwrap_or(false)
+}
+
+/// The Claude Desktop pill's target: the Claude app (Windows only — it has no
+/// Linux build).
 #[tauri::command]
 fn open_claude_desktop() -> bool {
     platform::open_claude_desktop()
@@ -1140,6 +1151,7 @@ pub fn run() {
             launch::launch_session,
             launch::pick_folder,
             launch::drop_into_session,
+            focus_session,
             open_claude_desktop,
             open_file_in_vscode,
             quit_app,
@@ -1153,6 +1165,7 @@ pub fn run() {
             status_line_preview,
             status_line_apply,
             codex_plan_usage,
+            memory::memory_profile,
             approval_decision,
             approval_answer,
             approval_ack,
@@ -1274,6 +1287,8 @@ pub fn run() {
             flow::flow_paste_again,
             flow::flow_models_download,
             flow::flow_models_remove,
+            speech::multilingual::flow_multilingual_download,
+            speech::multilingual::flow_multilingual_remove,
             flow::pill_state,
             flow::pill_hot,
             flow::pill_hover,
@@ -1307,6 +1322,9 @@ pub fn run() {
             secrets::warm_up();
             app.manage(phone_link::PhoneLink::new(handle.clone()));
             tray::build(&handle)?;
+            // The hidden settings webview starts executing immediately. Its
+            // first status/history/statistics reads must see the saved store.
+            flow::prepare(&handle);
             // Before the island: see create_settings_window.
             create_settings_window(&handle);
             // Same rule for Mochi's desktop window and the dictation pill.
@@ -1338,7 +1356,23 @@ pub fn run() {
             island::spawn_cursor_poll(handle.clone(), gate.clone());
 
             log::line(format!("--- Coucou {} started ---", env!("CARGO_PKG_VERSION")));
+            // Idle watchdog: the Parakeet model is ~650 MB resident. Once
+            // neither OK Coucou is listening nor a dictation/recording needs
+            // it, and it has been unused for a while, free it. Reloaded on
+            // the next use (about 2 s), overlapping with the user speaking.
+            let idle = handle.clone();
+            std::thread::Builder::new()
+                .name("coucou-mem-idle".into())
+                .spawn(move || loop {
+                    std::thread::sleep(std::time::Duration::from_secs(60));
+                    let busy = voice::is_listening() || flow::is_dictating() || notes::is_recording(&idle);
+                    if speech::unload_if_idle(busy) {
+                        log::line("speech: model freed after 5 min idle");
+                    }
+                })
+                .ok();
             hooks::ensure_hook_exe(&handle);
+            agents::upgrade_opencode_plugin();
             pipe::start(handle.clone());
             phone_link::start_if_enabled(&handle);
             brain::start(handle.clone());

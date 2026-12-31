@@ -6,7 +6,7 @@ import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import ts from "typescript";
 import { installFakeDom } from "./fakedom.mjs";
-import { calls, emit, sent } from "./tauri.mjs";
+import { calls, emit, sent, internals } from "./tauri.mjs";
 
 // The shell imports its stylesheet; layout is checked in the browser.
 registerHooks({
@@ -38,10 +38,10 @@ window.addEventListener = () => {};
 
 const { h } = await import("../src/views/dom.ts");
 const { onLanguageChange, setLanguage, t } = await import("../src/i18n/i18n.ts");
-const { FLOW_PAGES, MEMORY_PAGES, MOCHI_PAGES, NOTCH_PAGES, startHub } = await import("../src/hub/shell.ts");
+const { FLOW_PAGES, MAIL_PAGES, MEMORY_PAGES, MOCHI_PAGES, NOTCH_PAGES, startHub } = await import("../src/hub/shell.ts");
 const settle = () => new Promise((resolve) => setImmediate(resolve));
-/** The sidebar's own pages, in order: Flow, then the Mochis, then Memory (Mail is Windows only). */
-const MAIN = [...FLOW_PAGES, ...MOCHI_PAGES, ...MEMORY_PAGES];
+/** Windows shows Mail Overview between Flow and Mochis. */
+const MAIN = [...FLOW_PAGES, MAIL_PAGES[0], ...MOCHI_PAGES, ...MEMORY_PAGES];
 const GENERAL = NOTCH_PAGES.find((page) => page.id === "general");
 
 beforeEach(() => {
@@ -50,6 +50,12 @@ beforeEach(() => {
 });
 
 async function openHub() {
+  const invoke = internals.invoke;
+  internals.invoke = async (cmd, args) => cmd === "flow_status" ? {
+    prefs: { enabled: false, key: "right_ctrl", keyCombo: [], edge: "bottom", mic: "", keepDays: 30, voice: false },
+    models: { parakeet: { state: "missing" }, downloadMb: 700 },
+    keys: "ok", platform: "windows", mics: [],
+  } : invoke(cmd, args);
   const root = dom.root();
   const hub = await startHub(root, {
     version: "test",
@@ -58,6 +64,7 @@ async function openHub() {
     }])),
     renderNotch: async () => {},
   });
+  internals.invoke = invoke;
   // The fake DOM keeps no input value: the settings search field starts empty.
   for (const input of root.find(".hub-search-input")) input.value = "";
   // The settings entry point wires language changes to this public method.
@@ -143,7 +150,8 @@ test("the sidebar uses the selected language on its first render", async () => {
   const { root, off, buttons } = await openHub();
   try {
     assert.deepEqual(buttons.map((button) => button.textContent), MAIN.map((page) => page.title()));
-    assert.equal(root.find(".hub-sec")[2].textContent, t("Memory"));
+    assert.equal(root.find(".hub-sec")[1].textContent, "Mail");
+    assert.equal(root.find(".hub-sec")[3].textContent, t("Memory"));
     assert.equal(root.find(".hub-settings-btn")[0].textContent, t("Settings"));
     assert.equal(root.find(".hub-plans")[0].textContent, t("Plans"));
     assert.equal(root.find(".hub-status")[0].textContent, t("Dictation is off"));

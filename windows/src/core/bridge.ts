@@ -268,6 +268,9 @@ export const Bridge = {
    */
   openSession: (sessionId: string | null, path: string | null) =>
     call<boolean>("open_session", { sessionId, path }),
+  /** Focus only; never opens a fallback app for a question handoff. */
+  focusSession: (sessionId: string, path: string | null) =>
+    call<boolean>("focus_session", { sessionId, path }),
 
   /** The Claude desktop app, for the Claude Desktop pill (Windows only). */
   openClaudeDesktop: () => call<boolean>("open_claude_desktop"),
@@ -339,6 +342,11 @@ export const Bridge = {
    * is missing, not signed in or slow (15 s).
    */
   codexPlanUsage: () => call<unknown>("codex_plan_usage"),
+  /** Working-set size, model residency and voice state for Diagnostics. */
+  memoryProfile: () =>
+    call<{ workingSetMb: number; modelLoaded: boolean; voiceListening: boolean; audioQueueBound: number }>(
+      "memory_profile",
+    ),
 
   approvalDecision: (requestId: string, decision: "allow" | "deny") =>
     call<void>("approval_decision", { requestId, decision }),
@@ -395,7 +403,7 @@ export const Bridge = {
   phoneChatSetEnabled: (enabled: boolean) => callOrThrow<PhoneChatStatus>("phone_chat_set_enabled", { enabled }),
   phoneChatSetModels: (models: string[]) => callOrThrow<PhoneChatStatus>("phone_chat_set_models", { models }),
   phoneLinkPublish: (sessions: PhoneLinkSession[], approval: PhoneLinkApproval | null) =>
-    call<void>("phone_link_publish", { sessions, approval }),
+    call<boolean>("phone_link_publish", { sessions, approval }),
   phoneLinkPublishQuestion: (question: PhoneLinkQuestion | null) => call<void>("phone_link_publish_question", { question }),
   /** What Mochi wears ("auto" or an outfit), for phones that asked for it. */
   phoneLinkPublishPrefs: (outfit: string) => call<void>("phone_link_publish_prefs", { outfit }),
@@ -655,6 +663,7 @@ export interface AgyApprovalsStatus {
 }
 
 export interface AgentHookStatus {
+  updateAvailable?: boolean;
   /** The `--agent` name; its pill is `agent_<id>`. */
   id: string;
   name: string;

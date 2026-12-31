@@ -16,6 +16,7 @@ import { parseClaudePlan, restorePlanUsage } from "../core/plan";
 import { setClaudePlanUsage, storedClaudePlanUsage } from "../views/usage";
 import { N_, t } from "../i18n/i18n";
 import { Launch } from "../core/launch";
+import { openCodePillId } from "./session-routing";
 
 const CLAUDE_ID = "integration_claude";
 const CURSOR_ID = "agent_cursor";
@@ -29,11 +30,15 @@ const MAX_PENDING = 5;
  * then). Checked by id, so it can never take down a request that came later.
  */
 function armRequestTimeout(island: Island, requestId: string) {
-  window.setTimeout(() => {
+  const timer = window.setTimeout(() => {
+    requestTimers.delete(timer);
     if (State.pendingApproval?.requestId === requestId) dropPendingCard(island);
     else dropQueued((x) => x.requestId === requestId);
   }, 110_000);
+  requestTimers.add(timer);
 }
+
+const requestTimers = new Set<number>();
 
 /** Takes requests out of the line (their relay is released by the caller or gone). */
 function dropQueued(match: (x: ApprovalInfo) => boolean): ApprovalInfo[] {
@@ -68,6 +73,12 @@ export function dropPendingCard(island: Island): void {
 
 /** The return to idle that Stop arms, per pill, so the next turn can cancel it. */
 const stopTimers = new Map<string, number>();
+// Global plugins can be loaded in multiple OpenCode locations. Preserve native
+// event identity across their relays instead of showing a completion per copy.
+const seenNativeEvents = new Set<string>();
+const MAX_SEEN_NATIVE_EVENTS = 512;
+const deferredCompletions = new Map<string, string>();
+let processingHooks = 0;
 
 function cancelStopTimer(id: string): boolean {
   const timer = stopTimers.get(id);
@@ -75,6 +86,22 @@ function cancelStopTimer(id: string): boolean {
   window.clearTimeout(timer);
   stopTimers.delete(id);
   return true;
+}
+
+function expireCompletion(id: string, sessionId: string, external: boolean, checkSession: boolean) {
+  cancelStopTimer(id);
+  stopTimers.set(id, window.setTimeout(() => {
+    stopTimers.delete(id);
+    const current = State.tasks.find((task) => task.id === id);
+    if (!current || current.state !== "finished") return;
+    if (checkSession && (current.sessionId ?? "") !== sessionId) return;
+    if (external || State.mode !== "expanded") restoreAlertFocus();
+    if (external) State.removeTask(id);
+    else {
+      State.updateTask(id, "idle");
+      State.setPillBadge(id, null);
+    }
+  }, 5200));
 }
 
 /** The pill that was focused before another pill's alert borrowed the front. */
@@ -158,6 +185,8 @@ export function promptStep(raw: string): string | null {
 interface HookPayload {
   hook_event_name?: string;
   request_id?: string;
+  coucou_source_id?: string;
+  coucou_event_id?: string;
   session_id?: string;
   cwd?: string;
   message?: string;
@@ -286,7 +315,7 @@ function approvalTarget(tool: string, input: Record<string, unknown>): string {
  * The questions of an AskUserQuestion call, if the island can show all of them
  * as options to pick from. Anything it cannot is left to the terminal.
  */
-function askedQuestions(tool: string, input: Record<string, unknown>): AskedQuestion[] | null {
+function askedQuestions(tool: string, input: Record<string, unknown>, openCode = false): AskedQuestion[] | null {
   if (tool !== "AskUserQuestion" || !Array.isArray(input.questions)) return null;
   const out: AskedQuestion[] = [];
   for (const raw of input.questions as Record<string, unknown>[]) {
@@ -298,8 +327,9 @@ function askedQuestions(tool: string, input: Record<string, unknown>): AskedQues
         description: typeof o.description === "string" ? o.description : "",
       }));
     // A question cut short by the relay would be answered under the wrong text.
-    if (!question || question.endsWith("…") || options.length < 2) return null;
-    out.push({ question, options, multiSelect: raw.multiSelect === true });
+    const custom = openCode && raw.custom === true;
+    if (!question || question.endsWith("…") || (options.length < (openCode ? 1 : 2) && !custom)) return null;
+    out.push({ question, options, multiSelect: raw.multiSelect === true, ...(custom ? { custom: true } : {}) });
   }
   return out.length > 0 ? out : null;
 }
@@ -352,17 +382,59 @@ function recordDiff(agentId: string, payload: HookPayload) {
 export function registerHookHandlers(island: Island) {
   // The last plan numbers seen survive a restart, as on the Mac.
   State.planUsage ??= restorePlanUsage(storedClaudePlanUsage());
-  void onEvent<HookPayload>("hook", (payload) => handleHook(island, payload));
-  // The relay stopped waiting without a decision and the terminal has taken
-  // over: a card still up for that request would be lying (#857).
-  void onEvent<string>("approval-expired", (requestId) => {
-    dropQueued((x) => x.requestId === requestId);
-    if (State.pendingApproval?.requestId !== requestId) return;
-    dropPendingCard(island);
+  let draining = false;
+  let disposed = false;
+  const flushCompletions = () => {
+    if (disposed || draining || processingHooks || State.paused || State.pendingApproval || State.stateOverride || State.mode === "expanded") return;
+    if (State.focusId && stopTimers.has(State.focusId) && State.focusTask?.state === "finished") return;
+    draining = true;
+    try {
+      for (const [id, sessionId] of deferredCompletions) {
+        deferredCompletions.delete(id);
+        const task = State.tasks.find((task) => task.id === id);
+        if (!task || task.state !== "finished" || task.sessionId !== sessionId) continue;
+        State.setFocus(id);
+        expireCompletion(id, sessionId, true, true);
+        island.alert("finished");
+        void Bridge.log("opencode deferred completion presented");
+        break;
+      }
+    } finally { draining = false; }
+  };
+  const unsubscribe = State.subscribe(flushCompletions);
+  const registration = onEvent<HookPayload>("hook", (payload) => {
+    if (disposed) return;
+    processingHooks++;
+    try { handleHook(island, payload); }
+    finally { processingHooks--; flushCompletions(); }
   });
+  const expiration = onEvent<string>("approval-expired", (requestId) => {
+    if (disposed) return;
+    dropQueued((x) => x.requestId === requestId);
+    if (State.pendingApproval?.requestId === requestId) dropPendingCard(island);
+  });
+  return async () => {
+    disposed = true;
+    unsubscribe();
+    for (const id of stopTimers.keys()) cancelStopTimer(id);
+    for (const timer of requestTimers) window.clearTimeout(timer);
+    requestTimers.clear();
+    deferredCompletions.clear();
+    seenNativeEvents.clear();
+    const unlisten = await registration;
+    unlisten();
+    (await expiration)();
+  };
 }
 
 function handleHook(island: Island, payload: HookPayload) {
+  if (payload.hook_event_name === "CoucouRequestClosed") {
+    if (payload.request_id) dropQueued((x) => x.requestId === payload.request_id);
+    if (payload.request_id && State.pendingApproval?.requestId === payload.request_id) {
+      dropPendingCard(island);
+    }
+    return;
+  }
   // Account-wide numbers from the status line relay, not part of any session:
   // keep the latest, nothing else (no reveal, no sound), paused or not.
   if (payload.hook_event_name === "StatusLine") {
@@ -389,9 +461,29 @@ function handleHook(island: Island, payload: HookPayload) {
   // when it runs in Cursor's terminal (Mac #120), VS Code's otherwise.
   const validAgent = validateAgent(payload.coucou_agent);
   const workspaceId = payload.term_editor === "cursor" ? CURSOR_ID : CLAUDE_ID;
-  const agentId = validAgent ? `agent_${validAgent}` : workspaceId;
   const isExternalAgent = validAgent !== null;
   const sessionId = payload.session_id ?? "";
+  const agentId = validAgent === "opencode" ? openCodePillId(State.tasks, sessionId) :
+    validAgent ? `agent_${validAgent}` : workspaceId;
+  if (!agentId) {
+    if (payload.request_id) void Bridge.approvalDecline(payload.request_id);
+    void Bridge.log("opencode session display capacity reached; request remains available in OpenCode");
+    return;
+  }
+  if (validAgent === "opencode" && payload.coucou_event_id) {
+    const key = JSON.stringify([sessionId, name, payload.coucou_event_id]);
+    if (seenNativeEvents.has(key)) return;
+    seenNativeEvents.add(key);
+    if (seenNativeEvents.size > MAX_SEEN_NATIVE_EVENTS) {
+      seenNativeEvents.delete(seenNativeEvents.values().next().value!);
+    }
+  }
+  // Tool hooks use separate fire-and-forget relay processes. A delayed result
+  // can arrive after the native completion event; it does not start a new turn.
+  if (validAgent === "opencode" && (name === "PostToolUse" || name === "PostToolUseFailure")) {
+    const current = State.tasks.find((task) => task.id === agentId);
+    if (!current || (current.state === "finished" && current.sessionId === sessionId)) return;
+  }
 
   /** Alerts force the island open; work events only reveal the compact island. */
   const surface = (view: Parameters<Island["alert"]>[0], isAlert: boolean) => {
@@ -422,7 +514,9 @@ function handleHook(island: Island, payload: HookPayload) {
    * badge that timer was going to clear goes now.
    */
   const supersedeStop = () => {
-    if (cancelStopTimer(agentId)) State.setPillBadge(agentId, null);
+    deferredCompletions.delete(agentId);
+    const expired = cancelStopTimer(agentId);
+    if (expired || State.tasks.find((task) => task.id === agentId)?.pillBadge === "finished") State.setPillBadge(agentId, null);
   };
 
   // Requests of a turn that is over still in line are moot: released at once,
@@ -529,6 +623,7 @@ function handleHook(island: Island, payload: HookPayload) {
     }
 
     case "Stop": {
+      if (validAgent === "opencode") ensurePill();
       State.updateTask(agentId, "finished");
       // Claude Code puts the turn's answer in the Stop payload itself, so there is
       // no transcript to read (the relay does not even forward its path). Other
@@ -542,25 +637,31 @@ function handleHook(island: Island, payload: HookPayload) {
       }
       Sound.play("finish");
       // A card waiting for an answer is never covered by another alert.
-      if (showsAlert(agentId, focused)) surface("finished", true);
-      else State.setPillBadge(agentId, "finished");
+      // A collapsed notch may still have a service/older agent selected. That
+      // must not suppress a new completion popup. Do not steal an expanded
+      // view, a pending question, or the front just restored by closing one.
+      const showFinished = validAgent === "opencode"
+        ? !State.pendingApproval && (focused || (!pending && State.mode !== "expanded"))
+        : showsAlert(agentId, focused);
+      if (showFinished) {
+        if (!focused) State.setFocus(agentId);
+        surface("finished", true);
+      } else State.setPillBadge(agentId, "finished");
+      if (validAgent === "opencode") {
+        void Bridge.log(`opencode completion ${JSON.stringify({
+          session: sessionId, event: payload.coucou_event_id ?? null,
+          presentation: showFinished ? "finished-view" : State.pendingApproval ? "badge:pending-question" : "badge:background-view",
+        })}`);
+      }
       cancelStopTimer(agentId);
-      stopTimers.set(
-        agentId,
-        window.setTimeout(() => {
-          stopTimers.delete(agentId);
-          // While the island is open the alert's card stays on its own pill, and the
-          // pill you had comes back when it closes (island.ts), as on the Mac. An agent
-          // pill about to go hands the front back now.
-          if (isExternalAgent || State.mode !== "expanded") restoreAlertFocus();
-          if (isExternalAgent) {
-            State.removeTask(agentId);
-          } else {
-            State.updateTask(agentId, "idle");
-            State.setPillBadge(agentId, null);
-          }
-        }, 5200),
-      );
+      if (validAgent === "opencode" && !showFinished) {
+        // Never discard a completion while another view/question owns attention.
+        // Its existing badge remains until the finished view can be shown.
+        deferredCompletions.set(agentId, sessionId);
+      } else {
+        deferredCompletions.delete(agentId);
+        expireCompletion(agentId, sessionId, isExternalAgent, validAgent === "opencode");
+      }
       break;
     }
 
@@ -583,6 +684,7 @@ function handleHook(island: Island, payload: HookPayload) {
       // Nothing left for the timer to do, and it must not outlive the session: a
       // pill recreated within 5.2 s would be removed by it.
       cancelStopTimer(agentId);
+      deferredCompletions.delete(agentId);
       State.clearSessionDiffs(agentId);
       if (isExternalAgent) {
         State.removeTask(agentId);
@@ -604,6 +706,18 @@ function handleHook(island: Island, payload: HookPayload) {
       State.appendStep(agentId, t("• subagent done"));
       break;
 
+    case "OpenCodeFormClosed": {
+      if (validAgent === "opencode" && payload.coucou_source_id) {
+        const expired = dropQueued((x) => x.sessionId === sessionId && x.sourceId === payload.coucou_source_id);
+        for (const x of expired) void Bridge.approvalDecline(x.requestId);
+      }
+      if (validAgent === "opencode" && State.pendingApproval?.sourceId === payload.coucou_source_id &&
+          State.pendingApproval?.sessionId === sessionId && payload.coucou_source_id) {
+        void Bridge.approvalDecline(State.pendingApproval.requestId);
+        dropPendingCard(island);
+      }
+      break;
+    }
     case "PermissionRequest": {
       // Only Claude Code and the agents the relay can answer for (Codex, Copilot
       // CLI, Muse Code, and Antigravity's commands when that is turned on — same
@@ -637,7 +751,11 @@ function handleHook(island: Island, payload: HookPayload) {
       // Claude Code (including Claude Desktop) asking a question is not a permission to grant: the island
       // shows the options and sends back the one that was picked.
       const isClaude = !isExternalAgent || validAgent === "claude-desktop";
-      const questions = isClaude ? askedQuestions(tool, input) : null;
+      const questions = isClaude || validAgent === "opencode" ? askedQuestions(tool, input, validAgent === "opencode") : null;
+      if (validAgent === "opencode" && tool === "AskUserQuestion" && !questions) {
+        if (requestId) void Bridge.approvalDecline(requestId);
+        break;
+      }
       const view = questions ? "question" : "approval";
 
       const info: ApprovalInfo = {
@@ -647,6 +765,7 @@ function handleHook(island: Island, payload: HookPayload) {
         tool,
         command: approvalTarget(tool, input),
         ...(questions ? { questions } : {}),
+        ...(validAgent === "opencode" && payload.coucou_source_id ? { sourceId: payload.coucou_source_id } : {}),
       };
 
       // Coucou answers within 108 s or not at all; after that the terminal has

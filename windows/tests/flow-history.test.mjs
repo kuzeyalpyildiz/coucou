@@ -45,6 +45,7 @@ async function fixture(t, render) {
   t.mock.method(internals, "invoke", async (cmd, args) => {
     const fallback = await originalInvoke(cmd, args);
     if (cmd === "flow_history") return [entry("first", "Saved dictation")];
+    if (cmd === "flow_stats") return { all: { words: 2, wordsPerMinute: 60 }, streak: 1 };
     if (cmd === "flow_delete" || cmd === "flow_clear") return write(cmd, args);
     return fallback;
   });

@@ -4,8 +4,9 @@
 // While it is on, the microphone is open and a cheap energy detector cuts what
 // you say into stretches; only a stretch of speech goes to Parakeet, on this
 // computer, and only a stretch that starts with « OK Coucou » goes further:
-// what you said after it goes to Claude with your own key (brain.rs), never
-// the audio. Mochi shows it all in the pill at the bottom of the screen —
+// local app commands are handled without a model request (commands.rs).
+// With the separate AI assistant enabled, other requests go to Claude with
+// your own key (brain.rs), never the audio. Mochi shows it in the bottom pill —
 // listening, thinking, then the answer, said out loud by the system's voice
 // (the pill's speechSynthesis) or ElevenLabs with your key.
 //
@@ -14,6 +15,9 @@
 
 pub mod brain;
 pub mod wake;
+pub mod commands;
+#[cfg(windows)]
+mod apps_windows;
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -60,9 +64,13 @@ pub fn requirements_met() -> bool {
 
 /// Starts or stops listening to follow the preference.
 pub fn sync(app: &AppHandle) {
-    let wanted = crate::flow::get(app).is_some_and(|f| f.store.lock().unwrap().prefs.voice);
+    let (assistant, commands) = crate::flow::get(app).map(|f| {
+        let store = f.store.lock().unwrap();
+        (store.prefs.voice, store.prefs.voice_commands && cfg!(windows))
+    }).unwrap_or_default();
+    let wanted = (assistant && requirements_met()) || (commands && speech::is_ready());
     let mut running = RUNNING.lock().unwrap();
-    match (wanted && requirements_met(), running.is_some()) {
+    match (wanted, running.is_some()) {
         (true, false) => {
             let stop = Arc::new(AtomicBool::new(false));
             let app2 = app.clone();
@@ -114,9 +122,18 @@ enum Mode {
 
 fn run(app: AppHandle, stop: Arc<AtomicBool>) {
     let mic = crate::flow::get(&app).map(|f| f.store.lock().unwrap().prefs.mic.clone()).unwrap_or_default();
-    let (tx, rx) = mpsc::channel::<Vec<f32>>();
+    // Bounded: an unbounded queue grows without limit when transcription lags
+    // behind the microphone (slow model, busy CPU). Drop stale chunks instead.
+    let (tx, rx) = mpsc::sync_channel::<Vec<f32>>(4);
+    let mut dropped_chunks: u64 = 0;
+    // Last drop count we logged, so the warning fires once per 20 dropped
+    // chunks instead of on every received chunk once a multiple is reached.
+    let mut dropped_logged: u64 = 0;
     let capture = audio::Capture::start(audio::Source::Mic(if mic.is_empty() { None } else { Some(mic) }), move |s| {
-        let _ = tx.send(s.to_vec());
+        if tx.try_send(s.to_vec()).is_err() {
+            // Queue full: receiver is busy transcribing; this audio is stale.
+            // Dropping keeps memory bounded to ~4 chunks instead of growing.
+        }
     });
     let mut capture = match capture {
         Ok(c) => c,
@@ -130,19 +147,34 @@ fn run(app: AppHandle, stop: Arc<AtomicBool>) {
     let mut mode = Mode::Wake;
     let mut brain = brain::Brain::default();
     let mut hide_at: Option<Instant> = None;
-    // Silence for the question that follows « OK Coucou » (flow/hush.rs).
     let mut hush: Option<crate::flow::hush::Guard> = None;
     let quiet = || crate::flow::get(&app).is_some_and(|f| f.store.lock().unwrap().prefs.mute_others);
+    let mut last_profile = Instant::now();
     while !stop.load(Ordering::Relaxed) {
-        // Listening for a question or an answer: the other apps are quiet.
         let asking = matches!(mode, Mode::Command { .. } | Mode::FollowUp { .. });
-        if asking && hush.is_none() {
-            hush = crate::flow::hush::hush(quiet());
-        } else if !asking {
-            hush = None;
+        if asking && hush.is_none() { hush = crate::flow::hush::hush(quiet()); }
+        else if !asking { hush = None; }
+        // Periodic memory self-check: log working set + model state every 5 min
+        // while listening, so growth is visible in coucou.log without a debugger.
+        if last_profile.elapsed() > Duration::from_secs(300) {
+            last_profile = Instant::now();
+            crate::log::line(crate::memory::profile_line());
         }
         let chunk = match rx.recv_timeout(Duration::from_millis(300)) {
-            Ok(c) => Some(c),
+            Ok(c) => {
+                // If transcription fell behind, skip stale queued audio: only
+                // the freshest chunk matters for wake-word latency and memory.
+                let mut fresh = c;
+                while let Ok(newer) = rx.try_recv() {
+                    dropped_chunks += 1;
+                    fresh = newer;
+                }
+                if dropped_chunks - dropped_logged >= 20 {
+                    dropped_logged = dropped_chunks;
+                    crate::log::line(format!("voice: dropped {dropped_chunks} stale audio chunks (transcription lag)"));
+                }
+                Some(fresh)
+            }
             Err(mpsc::RecvTimeoutError::Timeout) => None,
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         };
@@ -200,7 +232,36 @@ fn run(app: AppHandle, stop: Arc<AtomicBool>) {
             let Some(question) = question else { continue };
             mode = Mode::Wake;
             vad.hangover = 25;
+            // Recognition can take time. Dictation/recording may have started,
+            // or listening may have been disabled, since this segment began.
+            if stop.load(Ordering::Relaxed) || pill::dictating(&app) || crate::notes::is_recording(&app) {
+                vad.reset();
+                continue;
+            }
             show(&app, Some(VoiceView { phase: "thinking".into(), heard: question.clone(), answer: String::new() }));
+            let (assistant, commands) = crate::flow::get(&app).map(|f| {
+                let store = f.store.lock().unwrap();
+                (store.prefs.voice, store.prefs.voice_commands && cfg!(windows))
+            }).unwrap_or_default();
+            if commands {
+                // This path never calls the AI brain or online speech output.
+                // Normal dictation has its own capture/process path, unchanged.
+                let result = commands::respond(&question, || {
+                    !stop.load(Ordering::Relaxed) && !pill::dictating(&app) && !crate::notes::is_recording(&app)
+                        && crate::flow::get(&app).is_some_and(|f| f.store.lock().unwrap().prefs.voice_commands)
+                });
+                if result.is_some() || !assistant {
+                    show(&app, Some(VoiceView {
+                        phase: "speaking".into(), heard: question,
+                        answer: result.unwrap_or_else(|| "Say OK Coucou, open, then an installed app's name.".into()),
+                    }));
+                    hide_at = Some(Instant::now() + Duration::from_secs(8));
+                    vad.reset();
+                    while rx.try_recv().is_ok() {}
+                    continue;
+                }
+            }
+            if !assistant { continue; }
             let reply = brain.respond(&app, &question);
             let answer = reply.as_ref().map(|r| r.text.clone()).unwrap_or_default();
             if answer.is_empty() {
@@ -443,13 +504,20 @@ fn music(app: &AppHandle, input: &Value) -> (String, bool) {
     }
 }
 
-/// Opens an app whose name matches: a Start menu shortcut on Windows, a
-/// .desktop entry on Linux. Nothing else is ever run.
+/// Windows voice modes share the registered app resolver. Linux uses its
+/// existing .desktop lookup. Recognized words never become shell commands.
 fn open_app(name: &str) -> (String, bool) {
     let wanted = wake::normalize(name);
     if wanted.is_empty() {
         return ("no name".into(), false);
     }
+    #[cfg(windows)]
+    {
+        let result = apps_windows::launch(&wanted, || true);
+        let acted = result.starts_with("Launch requested:");
+        (result, acted)
+    }
+    #[cfg(target_os = "linux")]
     match find_app(&wanted) {
         Some((label, launch)) => {
             launch();
@@ -457,37 +525,6 @@ fn open_app(name: &str) -> (String, bool) {
         }
         None => (format!("No app named {name} on this computer."), false),
     }
-}
-
-#[cfg(windows)]
-fn find_app(wanted: &str) -> Option<(String, Box<dyn FnOnce()>)> {
-    let mut roots = Vec::new();
-    if let Some(p) = std::env::var_os("APPDATA") {
-        roots.push(std::path::PathBuf::from(p).join("Microsoft\\Windows\\Start Menu\\Programs"));
-    }
-    if let Some(p) = std::env::var_os("ProgramData") {
-        roots.push(std::path::PathBuf::from(p).join("Microsoft\\Windows\\Start Menu\\Programs"));
-    }
-    let mut best: Option<(usize, std::path::PathBuf)> = None;
-    let mut stack = roots;
-    while let Some(dir) = stack.pop() {
-        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
-        for e in entries.flatten() {
-            let path = e.path();
-            if path.is_dir() {
-                stack.push(path);
-            } else if path.extension().is_some_and(|x| x.eq_ignore_ascii_case("lnk")) {
-                let stem = wake::normalize(&path.file_stem().unwrap_or_default().to_string_lossy());
-                let score = if stem == wanted { 0 } else if stem.starts_with(wanted) { 1 } else if stem.contains(wanted) { 2 } else { continue };
-                if best.as_ref().is_none_or(|(s, p)| score < *s || (score == *s && path.as_os_str().len() < p.as_os_str().len())) {
-                    best = Some((score, path));
-                }
-            }
-        }
-    }
-    let (_, path) = best?;
-    let label = path.file_stem()?.to_string_lossy().to_string();
-    Some((label, Box::new(move || crate::platform::reveal_folder(&path.to_string_lossy()))))
 }
 
 #[cfg(target_os = "linux")]
