@@ -1,0 +1,60 @@
+name: Custom Windows MSI build
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [custom/windows-0.8.4]
+
+permissions:
+  contents: read
+
+env:
+  VITE_EXPERIMENTAL_DICTATION: 'false'
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    defaults:
+      run:
+        working-directory: windows
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: windows/package-lock.json
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install locked frontend dependencies
+        run: npm ci
+      - name: Type check
+        run: npx --no-install tsc --noEmit
+      - name: Frontend tests
+        run: npm test
+      - name: Build bundled relay
+        run: cargo build --release --locked -p coucou-hook
+      - name: Native Rust tests
+        run: cargo test --workspace --locked
+      - name: Build Windows installer
+        run: npm run tauri -- build --bundles msi
+      - name: Stage installer and record checksum
+        run: |
+          $installers = @(Get-ChildItem target/release/bundle/msi -File -Filter *.msi)
+          if (!$installers.Count) { throw 'No MSI produced' }
+          New-Item -ItemType Directory -Path candidate
+          $installers | Copy-Item -Destination candidate
+          $installers | ForEach-Object {
+            $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $_.FullName).Hash
+            "$hash  $($_.Name)"
+          } | Set-Content -Encoding ascii candidate/SHA256SUMS.txt
+          $env:GITHUB_SHA | Set-Content -Encoding ascii candidate/BUILD-REF.txt
+      - uses: actions/upload-artifact@v7
+        with:
+          name: Coucou-Custom-Windows-0.8.4-${{ github.sha }}
+          path: windows/candidate/
+          if-no-files-found: error
+          retention-days: 14
